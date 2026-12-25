@@ -297,6 +297,7 @@
     <div class="export-panel" id="export-panel">
       <h3>📤 Gửi bài cho giáo viên</h3>
       <div style="font-size:.9em">File bài làm đã được tải về máy (gồm cả phần ghi âm). Hãy gửi file này cho giáo viên qua <b>Zalo</b> (chọn đính kèm <b>File</b>). Điện thoại: file nằm trong mục Tải xuống / Files.</div>
+      <p id="recInfo" style="margin:6px 0 10px"></p>
       <div class="export-actions">
         <button id="dlBtn">⬇️ Tải lại file bài làm</button>
         <button id="shareBtn" style="display:none">📲 Chia sẻ (Zalo…)</button>
@@ -355,7 +356,8 @@ function sha256(ascii){function r(v,a){return(v>>>a)|(v<<(32-a))}var mp=Math.pow
 let st = load() || {ans:{}, flags:{}, plays:{}, qplayed:{}, rec:{}, leaves:[], unlocks:[], lockAt:4, locked:false, started:false, submitted:false};
 st.flags = st.flags || {};
 function load(){ try{ return JSON.parse(localStorage.getItem(KEY)); }catch(e){ return null; } }
-function save(){ try{ localStorage.setItem(KEY, JSON.stringify(st)); }catch(e){ console.log('save fail', e); } }
+const slim = () => JSON.stringify(st, (k,v)=> k==='data' && typeof v==='string' && v.startsWith('data:audio') ? '' : v);  // bỏ phần âm thanh (đã nằm trong kho ghi âm)
+function save(){ try{ localStorage.setItem(KEY, idbOk ? slim() : JSON.stringify(st)); }catch(e){ try{ localStorage.setItem(KEY, slim()); }catch(e2){ console.log('save fail', e2); } } }
 const $ = id => document.getElementById(id);
 const esc = s => String(s==null?'':s).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const LET = ['A','B','C','D','E'];
@@ -414,7 +416,7 @@ function buildSheet(){
   }).join('');
 }
 function isDone(n){
-  if(n>=42){ const k=DATA.SPEAK[n-42].k; return !!(st.rec[k]&&st.rec[k].data); }
+  if(n>=42){ const k=DATA.SPEAK[n-42].k; return hasRec(st.rec[k]) || !!(st.submitted&&!st.speakOpen&&st.result&&hasRec(st.result.speak[n-42].rec)); }
   const v=st.ans['q'+n]; return Array.isArray(v) ? v.length>0 : (v!=null && String(v).trim()!=='');
 }
 function updSheet(){
@@ -485,56 +487,145 @@ document.addEventListener('click', e=>{
   a.play().catch(()=>{ st.plays[k]--; save(); b.classList.remove('playing'); updPlay(b); });
 });
 
+/* ============ KHO GHI ÂM (IndexedDB) — ghi âm nặng, không để trong localStorage ============ */
+let idbOk=false;
+function idb(mode, fn){ return new Promise((res,rej)=>{
+  let to=setTimeout(()=>rej(new Error('idb timeout')),4000); const fail=e=>{ clearTimeout(to); rej(e); };
+  try{ const o=indexedDB.open('hnnt_rec',1);
+    o.onupgradeneeded=()=>o.result.createObjectStore('r');
+    o.onerror=()=>fail(o.error); o.onblocked=()=>fail(new Error('blocked'));
+    o.onsuccess=()=>{ const db=o.result; try{ const t=db.transaction('r',mode), q=fn(t.objectStore('r'));
+      t.oncomplete=()=>{ clearTimeout(to); db.close(); res(q&&q.result); }; t.onerror=t.onabort=()=>{ db.close(); fail(t.error); }; }catch(e){ db.close(); fail(e); } };
+  }catch(e){ fail(e); } }); }
+const recPut=(k,r)=>idb('readwrite',s=>s.put({data:r.data,ts:r.ts},KEY+'|'+k));
+const recGet=k=>idb('readonly',s=>s.get(KEY+'|'+k));
+const recClear=()=>idb('readwrite',s=>{ DATA.SPEAK.forEach(x=>s.delete(KEY+'|'+x.k)); });
+/* Một đoạn ghi âm chỉ hợp lệ khi thật sự có dữ liệu (đoạn rỗng chỉ dài vài chục ký tự) */
+const hasRec = r => !!(r && typeof r.data==='string' && r.data.length>1500);
+const recCount = () => { const L=st.submitted&&!st.speakOpen&&st.result ? st.result.speak.map(s=>s.rec) : DATA.SPEAK.map(s=>st.rec[s.k]); return L.filter(hasRec).length; };
+/* Mở trang: nạp lại ghi âm từ kho, bỏ các đoạn rỗng của phiên bản cũ */
+async function hydrate(){
+  st.rec=st.rec||{}; const R=st.submitted&&st.result;
+  try{ await idb('readonly',s=>s.count()); idbOk=true; }catch(e){ idbOk=false; }
+  for(const {k} of DATA.SPEAK){
+    const item=R&&R.speak.find(s=>s.k===k), list=[st.rec[k], item&&item.rec].filter(Boolean);
+    if(idbOk && list.length){ try{ const v=await recGet(k);
+      for(const r of list){ if(!hasRec(r) && v && v.ts===r.ts) r.data=v.data; else if(r===list[0] && hasRec(r) && !(v&&v.ts===r.ts)) await recPut(k,r); } }catch(e){ console.log(e); idbOk=false; } }
+    if(st.rec[k] && !hasRec(st.rec[k])) delete st.rec[k];
+    if(item && item.rec && !hasRec(item.rec)) item.rec=null;
+  }
+}
+function toBlob(d){ const i=d.indexOf(','), b=atob(d.slice(i+1)), u=new Uint8Array(b.length); for(let j=0;j<b.length;j++) u[j]=b.charCodeAt(j); return new Blob([u],{type:d.slice(5,i).split(';')[0]}); }
+const recUrls={};
+function recUrl(k,d){ const c=recUrls[k]; if(c&&c.d===d) return c.u; if(c) URL.revokeObjectURL(c.u); recUrls[k]={d,u:URL.createObjectURL(toBlob(d))}; return recUrls[k].u; }
+
 /* ============ PHẦN NÓI: nghe câu hỏi → chuẩn bị 15s → ghi âm 45s ============ */
-let stream=null, recorder=null, recKey=null, chunks=[], tick=null, ignoreLeave=false;
-async function getMic(){
-  if(stream) return stream;
-  ignoreLeave=true;  // hộp thoại xin quyền micro không tính là rời trang
+let stream=null, recorder=null, recKey=null, tick=null, ignoreLeave=false, actx=null;
+const wait = ms => new Promise(r=>setTimeout(r,ms));
+const within = (p,ms) => Promise.race([p, wait(ms).then(()=>{ throw new Error('timeout'); })]);
+const IS_SAFARI = /AppleWebKit/i.test(navigator.userAgent) && !/Chrome|Chromium|Android|Edg\//i.test(navigator.userAgent);
+function dropMic(){ if(stream){ stream.getTracks().forEach(t=>t.stop()); stream=null; } }
+async function getMic(fresh){
+  const t=stream&&stream.getAudioTracks()[0];
+  if(!fresh && t && t.readyState==='live' && !t.muted) return stream;
+  dropMic(); ignoreLeave=true;  // hộp thoại xin quyền micro không tính là rời trang
   try{ stream = await navigator.mediaDevices.getUserMedia({audio:true}); }
   finally{ setTimeout(()=>{ ignoreLeave=false; }, 1500); }
   return stream;
 }
-function pickMime(){ for(const m of ['audio/webm;codecs=opus','audio/webm','audio/mp4','audio/ogg']) if(window.MediaRecorder && MediaRecorder.isTypeSupported(m)) return m; return ''; }
+/* Gọi trong thao tác bấm nút để iPhone cho phép dùng bộ xử lý âm thanh */
+function wakeAudio(){ try{ const C=window.AudioContext||window.webkitAudioContext; if(!C) return; if(!actx||actx.state==='closed') actx=new C(); if(actx.state!=='running') actx.resume().catch(()=>{}); }catch(e){} }
+function pickMime(){ const L=IS_SAFARI ? ['audio/mp4','audio/webm;codecs=opus'] : ['audio/webm;codecs=opus','audio/webm','audio/mp4','audio/ogg'];
+  for(const m of L) if(window.MediaRecorder && MediaRecorder.isTypeSupported(m)) return m; return ''; }
+/* Đóng gói sóng âm thô thành WAV 16 kHz */
+function toWav(parts, rate){
+  let n=0; parts.forEach(p=>n+=p.length); const all=new Float32Array(n); let o=0; parts.forEach(p=>{ all.set(p,o); o+=p.length; });
+  const out=Math.min(16000,rate), step=rate/out, m=Math.floor(n/step), v=new DataView(new ArrayBuffer(44+m*2));
+  const s=(p,t)=>{ for(let i=0;i<t.length;i++) v.setUint8(p+i,t.charCodeAt(i)); };
+  s(0,'RIFF'); v.setUint32(4,36+m*2,true); s(8,'WAVEfmt '); v.setUint32(16,16,true); v.setUint16(20,1,true); v.setUint16(22,1,true);
+  v.setUint32(24,out,true); v.setUint32(28,out*2,true); v.setUint16(32,2,true); v.setUint16(34,16,true); s(36,'data'); v.setUint32(40,m*2,true);
+  for(let i=0;i<m;i++){ const a=Math.floor(i*step), b=Math.max(a+1,Math.min(n,Math.floor((i+1)*step))); let x=0; for(let j=a;j<b;j++) x+=all[j]; x=Math.max(-1,Math.min(1,x/(b-a))); v.setInt16(44+i*2,x*32767,true); }
+  return new Blob([v.buffer],{type:'audio/wav'});
+}
+/* Ghi bằng 2 đường song song: MediaRecorder (file nhỏ) + sóng âm thô (dự phòng). Dừng xong giải mã lại để chắc chắn có tiếng. */
+function capture(mic){
+  const mime=pickMime(), chunks=[], pcm=[], t0=Date.now(); let mr=null, src=null, node=null, stopped=false, end;
+  const c={level:0, peak:0, onauto:null}; const ended=new Promise(r=>end=r);
+  try{ // Safari: không ép mức nén, vì có thể cho ra file rỗng
+    const opt={}; if(mime) opt.mimeType=mime; if(!IS_SAFARI) opt.audioBitsPerSecond=32000;
+    try{ mr=new MediaRecorder(mic,opt); }catch(e){ mr=new MediaRecorder(mic); }
+    mr.ondataavailable=ev=>{ if(ev.data&&ev.data.size) chunks.push(ev.data); };
+    mr.onstop=()=>{ end(); if(!stopped&&c.onauto) c.onauto(); }; mr.onerror=()=>end();
+    mr.start();
+  }catch(e){ console.log('MediaRecorder', e); mr=null; end(); }
+  try{ wakeAudio(); src=actx.createMediaStreamSource(mic); node=actx.createScriptProcessor(4096,1,1);
+    node.onaudioprocess=ev=>{ const d=ev.inputBuffer.getChannelData(0); pcm.push(new Float32Array(d)); let p=0; for(let i=0;i<d.length;i++){ const a=Math.abs(d[i]); if(a>p) p=a; } c.level=p; if(p>c.peak) c.peak=p; };
+    src.connect(node); node.connect(actx.destination);
+  }catch(e){ console.log('PCM', e); node=null; }
+  c.hasMeter=()=>pcm.length>0;
+  c.stop=async()=>{
+    stopped=true; const dur=(Date.now()-t0)/1000;
+    try{ if(mr&&mr.state!=='inactive') mr.stop(); }catch(e){ end(); }
+    try{ await within(ended,3000); }catch(e){}
+    try{ if(node){ node.onaudioprocess=null; src.disconnect(); node.disconnect(); } }catch(e){}
+    const main=chunks.length ? new Blob(chunks,{type:((mr&&mr.mimeType)||mime||'audio/webm').split(';')[0]}) : null;
+    let n=0; pcm.forEach(p=>n+=p.length); const wavSec=actx?n/actx.sampleRate:0, wavOk=wavSec>=Math.min(1,dur*.5) && c.peak>=.003;
+    let okMain=false, peak=c.peak;
+    if(main && main.size>1000){
+      try{ const buf=await main.arrayBuffer(); const a=await within(new Promise((r,j)=>{ const p=actx.decodeAudioData(buf,r,j); if(p&&p.catch) p.catch(j); }),5000);
+        const d=a.getChannelData(0); let p=0; for(let i=0;i<d.length;i++){ const x=Math.abs(d[i]); if(x>p) p=x; }
+        peak=Math.max(peak,p); okMain=a.duration>=Math.min(1,dur*.5) && p>=.003;
+      }catch(e){ okMain=!wavOk && !(c.hasMeter() && c.peak<.003) && main.size>4000; } // không giải mã được: ưu tiên bản dự phòng
+    }
+    const blob=okMain?main:(wavOk?toWav(pcm,actx.sampleRate):null);
+    return {blob, dur, why: blob ? (dur<1?'short':'') : (dur<1?'short':'silent')};
+  };
+  return c;
+}
+const FAIL={ short:'✖ Đoạn ghi quá ngắn — hãy ghi lại (không tính lượt).', silent:'✖ Máy không thu được tiếng — hãy ghi lại (không tính lượt). Nếu vẫn bị: tắt app khác đang dùng micro, tháo tai nghe Bluetooth.', mic:'✖ Không dùng được micro — hãy cấp quyền micro rồi bấm Ghi âm lại.' };
+function sayS(k,t,red){ const e=$('ss_'+k); e.textContent=t; e.classList.toggle('red',!!red); }
 $('micTest').onclick = async ()=>{
   const ms=$('micStatus');
-  if(!navigator.mediaDevices || !window.MediaRecorder){ ms.textContent='✖ Trình duyệt này không ghi âm được. Hãy mở bằng Chrome (Android/máy tính) hoặc Safari (iPhone).'; ms.classList.add('red'); return; }
-  if(recorder) return;
-  try{ await getMic(); }catch(e){ ms.textContent='✖ Chưa cho phép micro — bấm biểu tượng 🔒/ⓘ cạnh thanh địa chỉ để cấp quyền micro rồi thử lại.'; ms.classList.add('red'); return; }
-  ms.classList.remove('red'); ms.textContent='🔴 Đang ghi thử 3 giây — hãy nói "你好"…';
-  const mime=pickMime(); const ch=[]; let r;
-  try{ r=new MediaRecorder(stream, mime?{mimeType:mime}:{}); }catch(e){ r=new MediaRecorder(stream); }
-  r.ondataavailable=ev=>{ if(ev.data.size) ch.push(ev.data); };
-  r.onstop=()=>{ const url=URL.createObjectURL(new Blob(ch,{type:r.mimeType||mime}));
-    ms.innerHTML='✔ Micro hoạt động. Nghe lại thử: <audio controls src="'+url+'" style="vertical-align:middle;height:34px"></audio> Nếu không nghe thấy tiếng mình, hãy kiểm tra micro / đổi trình duyệt.'; };
-  r.start(); setTimeout(()=>r.stop(), 3000);
+  if(!navigator.mediaDevices || !(window.MediaRecorder||window.AudioContext||window.webkitAudioContext)){ ms.textContent='✖ Trình duyệt này không ghi âm được. Hãy mở bằng Chrome (Android/máy tính) hoặc Safari (iPhone).'; ms.classList.add('red'); return; }
+  if(recorder||curAudio) return; wakeAudio(); $('micTest').disabled=true;
+  try{
+    try{ await getMic(true); }catch(e){ ms.textContent='✖ Chưa cho phép micro — bấm biểu tượng 🔒/ⓘ cạnh thanh địa chỉ để cấp quyền micro rồi thử lại.'; ms.classList.add('red'); return; }
+    ms.classList.remove('red'); ms.textContent='🔴 Đang ghi thử 3 giây — hãy nói "你好"…';
+    recorder=capture(stream); await wait(3000); const r=await recorder.stop();
+    if(r.blob) ms.innerHTML='✔ Micro hoạt động. Nghe lại thử: <audio controls src="'+URL.createObjectURL(r.blob)+'" style="vertical-align:middle;height:34px"></audio>';
+    else { ms.textContent='✖ Máy không thu được tiếng. Kiểm tra micro / tai nghe rồi thử lại, hoặc đổi trình duyệt.'; ms.classList.add('red'); }
+  } finally { recorder=null; dropMic(); $('micTest').disabled=false; }
 };
+/* Phần nói mở khi đang thi, hoặc khi giáo viên cho ghi bổ sung sau khi nộp */
+function frozenS(){ return st.speakOpen ? false : frozen(); }
 function renderSpeak(k){
   const r=st.rec[k], n=qn(k), played=n>0, btn=document.querySelector(`.play-btn[data-sq="${k}"]`);
-  btn.disabled = n>=2 || frozen() || recKey===k; btn.textContent = n>=2 ? '✔ Đã nghe 2/2 lần' : (n===1 ? '▶ Nghe lại (còn 1 lần)' : '▶ Nghe câu hỏi');
+  btn.disabled = n>=2 || frozenS() || recKey===k; btn.textContent = n>=2 ? '✔ Đã nghe 2/2 lần' : (n===1 ? '▶ Nghe lại (còn 1 lần)' : '▶ Nghe câu hỏi');
   if(recKey===k) return;
   const box=$('sr_'+k);
-  if(r && r.data){
-    $('ss_'+k).textContent='✔ Đã ghi âm'; $('ss_'+k).classList.remove('red');
-    box.innerHTML = `<audio controls src="${r.data}"></audio>` + (frozen() ? '' : ((r.tries||1)<2 ? `<button type="button" class="ghost-btn" data-rerec="${k}">🔁 Ghi lại (còn 1 lần)</button>` : '<span class="play-count">Đã dùng hết lượt ghi lại</span>'));
-  } else if(played && !frozen()){
+  if(hasRec(r)){
+    sayS(k,'✔ Đã ghi âm'+(r.dur?` (${Math.round(r.dur)} giây)`:'')+' — hãy bấm nghe lại');
+    box.innerHTML = `<audio controls src="${recUrl(k,r.data)}"></audio>` + (frozenS() ? '' : ((r.tries||1)<2 ? `<button type="button" class="ghost-btn" data-rerec="${k}">🔁 Ghi lại (còn 1 lần)</button>` : '<span class="play-count">Đã dùng hết lượt ghi lại</span>'));
+  } else if(played && !frozenS()){
     box.innerHTML = `<button type="button" class="rec-btn" data-recnow="${k}">🎙 Ghi âm</button>`;
   } else box.innerHTML = '';
 }
 function qn(k){ st.qplays=st.qplays||{}; if(st.qplays[k]==null) st.qplays[k]=st.qplayed&&st.qplayed[k]?1:0; return st.qplays[k]; }
 document.addEventListener('click', async e=>{
-  if(frozen()) return;
+  if(frozenS()) return;
   const q=e.target.closest('.play-btn[data-sq]');
-  if(q && !q.disabled){ if(recorder) return; const k=q.dataset.sq; if(qn(k)>=2) return; stopAudio(); clearInterval(tick);
-    try{ await getMic(); }catch(err){ $('ss_'+k).textContent='✖ Cần cho phép micro trước'; $('ss_'+k).classList.add('red'); return; }
-    st.qplays[k]=qn(k)+1; st.qplayed[k]=true; save(); q.disabled=true; q.textContent=`🔊 Đang phát (lần ${st.qplays[k]}/2)…`;
+  if(q && !q.disabled){ if(recorder||recKey) return; const k=q.dataset.sq; if(qn(k)>=2) return; wakeAudio(); stopAudio(); clearInterval(tick); q.disabled=true;
+    try{ await getMic(); }catch(err){ q.disabled=false; sayS(k,'✖ Cần cho phép micro trước',true); return; }
+    st.qplayed=st.qplayed||{}; st.qplays[k]=qn(k)+1; st.qplayed[k]=true; save(); q.textContent=`🔊 Đang phát (lần ${st.qplays[k]}/2)…`;
     $('sr_'+k).innerHTML='';
-    const hasRec=!!(st.rec[k]&&st.rec[k].data);
-    const after=()=>{ curAudio=null; renderSpeak(k); if(!hasRec) prep(k); };
+    const had=hasRec(st.rec[k]);
     const a=new Audio('data:audio/mpeg;base64,'+AUDIO[k]); curAudio=a;
-    a.onended=after; a.play().catch(after);
+    a.onended=()=>{ a.onpause=null; curAudio=null; renderSpeak(k); if(!had) prep(k); };
+    a.onpause=()=>{ if(!a.ended){ if(curAudio===a) curAudio=null; renderSpeak(k); } };
+    a.play().catch(()=>{ a.onpause=null; if(curAudio===a) curAudio=null; st.qplays[k]--; save(); renderSpeak(k); sayS(k,'Chưa phát được — bấm nghe lại (không tính lượt)',true); });
     return; }
-  const rn=e.target.closest('[data-recnow]'); if(rn){ clearInterval(tick); startRec(rn.dataset.recnow); return; }
-  const rr=e.target.closest('[data-rerec]'); if(rr){ startRec(rr.dataset.rerec); return; }
+  const rn=e.target.closest('[data-recnow]'); if(rn){ wakeAudio(); clearInterval(tick); startRec(rn.dataset.recnow); return; }
+  const rr=e.target.closest('[data-rerec]'); if(rr){ wakeAudio(); clearInterval(tick); startRec(rr.dataset.rerec); return; }
   if(e.target.closest('[data-stop]')) stopRec();
 });
 function prep(k){
@@ -544,25 +635,50 @@ function prep(k){
   tick=setInterval(()=>{ s--; const el=$('pc_'+k); if(el) el.textContent=s; if(s<=0){ clearInterval(tick); startRec(k); } }, 1000);
 }
 async function startRec(k){
-  if(recorder || frozen()) return;
-  try{ await getMic(); }catch(e){ $('ss_'+k).textContent='✖ Không dùng được micro'; $('ss_'+k).classList.add('red'); return; }
-  stopAudio(); chunks=[]; recKey=k; { const pb=document.querySelector(`.play-btn[data-sq="${k}"]`); if(pb) pb.disabled=true; }
-  let mime=pickMime();
-  try{ recorder = new MediaRecorder(stream, mime?{mimeType:mime, audioBitsPerSecond:32000}:{}); }
-  catch(e){ recorder = new MediaRecorder(stream); }
-  recorder.ondataavailable = ev=>{ if(ev.data.size) chunks.push(ev.data); };
-  recorder.onstop = ()=>{
-    const blob=new Blob(chunks,{type:recorder.mimeType||mime||'audio/webm'}); const fr=new FileReader();
-    fr.onload=()=>{ const prev=st.rec[k]; st.rec[k]={data:fr.result, mime:blob.type, tries:(prev&&prev.data?(prev.tries||1)+1:1), ts:Date.now()}; save(); recorder=null; recKey=null; renderSpeak(k); updSheet(); };
-    fr.readAsDataURL(blob);
-  };
-  recorder.start();
-  let s=45;
-  $('sr_'+k).innerHTML = `<span class="recdot"></span><span class="rec-status red">Đang ghi âm… <span id="rc_${k}">45</span> giây</span> <button type="button" class="ghost-btn" data-stop="1">⏹ Dừng</button>`;
+  if(recorder || recKey || frozenS()) return;
+  stopAudio(); recKey=k; { const pb=document.querySelector(`.play-btn[data-sq="${k}"]`); if(pb) pb.disabled=true; }
+  sayS(k,''); $('sr_'+k).innerHTML='<span class="rec-status">🎙 Đang mở micro…</span>';
+  try{ await getMic(true); }catch(e){ recKey=null; renderSpeak(k); sayS(k,FAIL.mic,true); return; }   // luôn mở micro mới cho mỗi lần ghi
+  if(frozenS()){ recKey=null; dropMic(); renderSpeak(k); return; }
+  const cap=recorder=capture(stream); cap.onauto=stopRec;
+  let s=45, n=0;
+  $('sr_'+k).innerHTML = `<span class="recdot"></span><span class="rec-status red">Đang ghi âm… <span id="rc_${k}">45</span> giây</span> <span style="display:inline-block;width:90px;height:10px;background:#e3ece5;border-radius:5px;overflow:hidden"><span id="lv_${k}" style="display:block;height:100%;width:0;background:var(--green)"></span></span> <button type="button" class="ghost-btn" data-stop="1">⏹ Dừng</button>`;
   clearInterval(tick);
-  tick=setInterval(()=>{ s--; const el=$('rc_'+k); if(el) el.textContent=s; if(s<=0) stopRec(); }, 1000);
+  tick=setInterval(()=>{ n++; const lv=$('lv_'+k); if(lv) lv.style.width=Math.min(100,Math.round(Math.sqrt(cap.level)*130))+'%';
+    if(n%5) return; s--; const el=$('rc_'+k); if(el) el.textContent=s;
+    if(s===41 && cap.hasMeter() && cap.peak<.003) sayS(k,'⚠️ Chưa nghe thấy tiếng bạn — kiểm tra micro',true);
+    if(s<=0) stopRec(); }, 200);
 }
-function stopRec(){ clearInterval(tick); if(recorder && recorder.state!=='inactive') recorder.stop(); }
+async function stopRec(){
+  const cap=recorder, k=recKey; if(!cap || !k || cap.closing) return; cap.closing=true; clearInterval(tick);
+  $('sr_'+k).innerHTML='<span class="rec-status">⏳ Đang lưu và kiểm tra ghi âm…</span>';
+  let msg=FAIL.silent;
+  try{
+    const r=await cap.stop(); msg=r.why?FAIL[r.why]:'';
+    if(!msg){
+      const data=await new Promise((ok,no)=>{ const f=new FileReader(); f.onload=()=>ok(f.result); f.onerror=()=>no(f.error); f.readAsDataURL(r.blob); });
+      const prev=st.rec[k], rec={data, mime:r.blob.type, dur:Math.round(r.dur*10)/10, tries:hasRec(prev)?(prev.tries||1)+1:1, ts:Date.now()};
+      if(!hasRec(rec)) msg=FAIL.silent;
+      else { st.rec[k]=rec; if(idbOk){ try{ await recPut(k,rec); }catch(e){ console.log(e); idbOk=false; } } save(); }
+    }
+  }catch(e){ console.log(e); msg=FAIL.silent; }
+  finally{ dropMic(); recorder=null; recKey=null; renderSpeak(k); if(msg) sayS(k, msg+(hasRec(st.rec[k])?' Bản ghi trước vẫn được giữ.':''), true); updSheet(); updExtra(); }
+}
+
+/* ============ GHI BỔ SUNG PHẦN NÓI (sau khi nộp, cần mật khẩu giáo viên) ============ */
+function updExtra(){
+  const p=$('recInfo'); if(!p || !st.submitted) return; const c=recCount(), N=DATA.SPEAK.length;
+  p.innerHTML = st.speakOpen
+    ? `<b>🎙 Đang ghi bổ sung phần Nói: ${c}/${N} câu.</b> Ghi xong ở câu 42–46 rồi bấm: <button type="button" class="submit-btn" id="spkDone">✅ Nộp bổ sung</button>`
+    : (c<N ? `<b style="color:var(--red)">⚠️ File bài làm chỉ có ${c}/${N} đoạn ghi âm.</b> Hãy liên hệ giáo viên để ghi bổ sung: <input type="password" id="spkPw" placeholder="Mật khẩu giáo viên" style="padding:6px 8px;border:1px solid var(--line);border-radius:8px"> <button type="button" class="ghost-btn" id="spkOpen">🎙 Ghi bổ sung phần Nói</button> <span class="err" id="spkErr"></span>`
+           : `<b style="color:var(--green-dark)">🎙 File bài làm có đủ ${c}/${N} đoạn ghi âm.</b>`);
+  if($('spkOpen')) $('spkOpen').onclick=()=>{
+    if(sha256($('spkPw').value.trim())!==UNLOCK_HASH){ $('spkErr').textContent='❌ Mật khẩu không đúng.'; return; }
+    st.rec={}; st.qplays={}; st.qplayed={}; st.result.speak.forEach(s=>{ if(hasRec(s.rec)){ st.rec[s.k]=s.rec; } });
+    st.speakOpen=true; save(); updExtra(); updSheet(); DATA.SPEAK.forEach(s=>renderSpeak(s.k)); $('q42').scrollIntoView({behavior:'smooth',block:'center'}); };
+  if($('spkDone')) $('spkDone').onclick=()=>{ if(recorder||recKey) return; clearInterval(tick); stopAudio();
+    st.result.speak.forEach(s=>{ s.rec=st.rec[s.k]||null; }); st.result.speakTs=Date.now(); st.speakOpen=false; save(); refreshFrozen(); updExtra(); updSheet(); download(); };
+}
 
 /* ============ ĐỒNG HỒ — hết giờ tự động nộp ============ */
 let timerInt=null;
@@ -650,20 +766,22 @@ function buildResult(reason){
   return {v:2, test:'Bài kiểm tra đầu vào Sơ cấp 2', info:st.info, startTs:st.startTs, submitTs:Date.now(), reason,
     leaves:st.leaves, unlocks:st.unlocks, items, auto,
     write:{prompt:DATA.WRITE_PROMPT, text:st.ans.q41||'', sample:DATA.WRITE_SAMPLE},
-    speak:DATA.SPEAK.map(s=>({k:s.k, q:s.q, vi:s.vi, sample:s.sample, rec:st.rec[s.k]||null}))};
+    speak:DATA.SPEAK.map(s=>({k:s.k, q:s.q, vi:s.vi, sample:s.sample, rec:hasRec(st.rec[s.k])?st.rec[s.k]:null}))};
 }
 $('btn-submit').onclick=()=>{
   if(frozen()) return;
   let blank=0; for(let i=1;i<=TOTAL_Q;i++) if(!isDone(i)) blank++;
   $('subMsg').innerHTML = blank ? `Bạn còn <b>${blank}</b> câu chưa làm (xem bảng 答题卡). Nộp bài rồi thì không sửa được nữa.` : 'Bạn đã làm tất cả các câu. Nộp bài rồi thì không sửa được nữa.';
+  const miss=DATA.SPEAK.map((s,i)=>hasRec(st.rec[s.k])?0:42+i).filter(Boolean);
+  if(miss.length) $('subMsg').innerHTML += `<br><b style="color:var(--red)">🎙 Chưa có ghi âm: câu ${miss.join(', ')}.</b>`;
   openM('subM');
 };
 $('subOk').onclick=()=>{ closeM('subM'); doSubmit('Học viên nộp bài'); };
 function doSubmit(reason){
   if(st.submitted) return;
-  if(recorder){ stopRec(); setTimeout(()=>doSubmit(reason), 800); return; }
+  if((recorder||recKey) && (doSubmit.n=(doSubmit.n||0)+1)<=30){ stopRec(); clearInterval(timerInt); setTimeout(()=>doSubmit(reason), 500); return; }  // chờ lưu xong đoạn đang ghi
   stopAudio(); clearInterval(tick); clearInterval(timerInt);
-  st.result=buildResult(reason); st.rec={}; st.submitted=true; st.locked=false; save();
+  st.result=buildResult(reason); st.submitted=true; st.locked=false; save();
   ['warnM','lockM','pyM','subM'].forEach(closeM);
   showSubmitted(); download();
   if(reason.indexOf('Hết giờ')===0) info('⏰ Hết giờ', 'Đã hết 60 phút. Bài thi đã được tự động nộp và tải file bài làm về máy.');
@@ -680,7 +798,7 @@ function showSubmitted(){
   $('locked-note').style.display='block';
   $('locked-note').textContent = `🔒 Bạn đã nộp bài lúc ${new Date(R.submitTs).toLocaleString('vi-VN')} (${R.reason}). Bài làm đã khoá.`;
   document.querySelector('.timer-note').textContent='Bài làm đã khoá — gửi file bài làm cho giáo viên qua Zalo'; const t=$('exam-timer'); t.textContent='✅ Đã nộp bài'; t.classList.remove('timer-warning','timer-danger');
-  refreshFrozen();
+  refreshFrozen(); updExtra();
   try{ if(navigator.canShare && navigator.canShare({files:[resultFile()]})) $('shareBtn').style.display='inline-block'; }catch(e){}
   $('submitted-panel').scrollIntoView({behavior:'smooth', block:'center'});
 }
@@ -688,11 +806,11 @@ function slug(s){ return s.normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/đ/g
 function fileName(){ const d=new Date(st.result.submitTs), p=x=>String(x).padStart(2,'0');
   return `BaiLam_DauVao_SC2_${slug(st.info.name)||'HocVien'}_${p(d.getDate())}${p(d.getMonth()+1)}_${p(d.getHours())}${p(d.getMinutes())}.html`; }
 function resultFile(){ return new File([teacherHTML(st.result)], fileName(), {type:'text/html'}); }
-function download(){ const f=resultFile(), a=document.createElement('a'); a.href=URL.createObjectURL(f); a.download=f.name; document.body.appendChild(a); a.click(); setTimeout(()=>{ URL.revokeObjectURL(a.href); a.remove(); }, 4000); }
+function download(){ const f=resultFile(), a=document.createElement('a'); a.href=URL.createObjectURL(f); a.download=f.name; document.body.appendChild(a); a.click(); setTimeout(()=>{ URL.revokeObjectURL(a.href); a.remove(); }, 60000); }
 $('dlBtn').onclick=download;
 $('shareBtn').onclick=async()=>{ try{ await navigator.share({files:[resultFile()], title:'Bài làm – '+st.info.name}); }catch(e){} };
 $('btn-reset').onclick=()=>{ $('newPw').value=''; $('newErr').textContent=''; openM('newM'); };
-$('newOk').onclick=()=>{ if(sha256($('newPw').value.trim())===UNLOCK_HASH){ st={}; localStorage.removeItem(KEY); location.reload(); } else $('newErr').textContent='❌ Mật khẩu không đúng.'; };
+$('newOk').onclick=()=>{ if(sha256($('newPw').value.trim())===UNLOCK_HASH){ st={}; localStorage.removeItem(KEY); recClear().catch(()=>{}).then(()=>location.reload()); } else $('newErr').textContent='❌ Mật khẩu không đúng.'; };
 
 /* ================= FILE BÀI LÀM CHO GIÁO VIÊN ================= */
 function teacherHTML(R){
@@ -715,6 +833,7 @@ input.s{width:58px;padding:4px;font-size:1em;border:2px solid #dcefe0;border-rad
 <script>
 const R=${json};
 const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const U={};function recU(d){if(U[d])return U[d];const i=d.indexOf(','),b=atob(d.slice(i+1)),u=new Uint8Array(b.length);for(let j=0;j<b.length;j++)u[j]=b.charCodeAt(j);return U[d]=URL.createObjectURL(new Blob([u],{type:d.slice(5,i).split(';')[0]}))}
 const fmt=t=>{const d=new Date(t);return d.toLocaleString('vi-VN')};
 const SK='hnnt_cham_'+R.info.phone+'_'+R.submitTs; let M={}; try{M=JSON.parse(localStorage.getItem(SK))||{}}catch(e){}
 const PART={I:'Phần I – Nghe',II:'Phần II – Từ vựng, Ngữ pháp, Đọc',III:'Phần III – Viết (câu 31–40)'};
@@ -726,7 +845,7 @@ h+='<div class="card"><h2>Kết quả theo kỹ năng</h2><table><tr><th>Kỹ n�
 ['I','II','III'].forEach(p=>{const it=R.items.filter(x=>x.part===p);const s=it.reduce((a,b)=>a+b.pts,0),m=it.reduce((a,b)=>a+b.max,0);
  h+='<div class="card"><h2>'+PART[p]+' — '+s+' / '+m+'</h2><table><tr><th>Câu</th><th>Dạng</th><th>Đề</th><th>Học viên</th><th>Đáp án</th><th></th></tr>'+it.map(x=>'<tr><td>'+x.n+'</td><td>'+x.type+'</td><td class="zh">'+esc(x.prompt)+'</td><td class="zh">'+(esc(x.stu)||'<i class="sm">(bỏ trống)</i>')+'</td><td class="zh">'+esc(x.key)+'</td><td class="'+(x.ok?'ok':'no')+'">'+(x.ok?'✔ '+x.pts:'✘ 0')+'</td></tr>').join('')+'</table></div>';});
 h+='<div class="card"><h2>Câu 41 – Viết tin nhắn (GV chấm, 10 điểm)</h2><p class="sm">'+esc(R.write.prompt)+'</p><div class="pre zh">'+(esc(R.write.text)||'<i class="sm">(bỏ trống)</i>')+'</div><p class="sm">Bài mẫu: <span class="zh">'+esc(R.write.sample)+'</span></p><table><tr><th>Nội dung (0–4)</th><th>Ngữ pháp (0–3)</th><th>Từ vựng & chữ Hán (0–3)</th></tr><tr><td><input class="s" data-k="w1" data-max="4" type="number" step="0.5" min="0" max="4"></td><td><input class="s" data-k="w2" data-max="3" type="number" step="0.5" min="0" max="3"></td><td><input class="s" data-k="w3" data-max="3" type="number" step="0.5" min="0" max="3"></td></tr></table></div>';
-h+='<div class="card"><h2>Phần IV – Nói (GV chấm, 20 điểm)</h2><p class="sm">Nên mở file này bằng <b>Google Chrome</b> để nghe được ghi âm từ mọi loại điện thoại. Mỗi câu 4 điểm: Phát âm & thanh điệu (0–1,5) · Ngữ pháp & từ vựng (0–1,5) · Trả lời đúng ý & trôi chảy (0–1).</p>'+R.speak.map((s,i)=>'<div style="border-top:1px dashed #dfe8e1;padding:10px 0"><b>Câu '+(42+i)+'.</b> <span class="zh">'+esc(s.q)+'</span>'+(s.vi?'<div class="sm">'+esc(s.vi)+'</div>':'')+'<div style="margin:6px 0">'+(s.rec&&s.rec.data?'<audio controls src="'+s.rec.data+'"></audio> <span class="sm">(ghi '+(s.rec.tries||1)+' lần)</span>':'<i class="no">Không có ghi âm</i>')+'</div><div class="sm">Gợi ý: <span class="zh">'+esc(s.sample)+'</span></div>Phát âm (≤1,5) <input class="s" data-k="s'+i+'a" data-max="1.5" type="number" step="0.5" min="0" max="1.5"> Ngữ pháp (≤1,5) <input class="s" data-k="s'+i+'b" data-max="1.5" type="number" step="0.5" min="0" max="1.5"> Đúng ý (≤1) <input class="s" data-k="s'+i+'c" data-max="1" type="number" step="0.5" min="0" max="1"></div>').join('')+'<p>Nhận xét của GV:</p><textarea id="cmt" style="width:100%;min-height:70px;font-size:1em"></textarea></div>';
+h+='<div class="card"><h2>Phần IV – Nói (GV chấm, 20 điểm)</h2><p class="sm">Nên mở file này bằng <b>Google Chrome</b> để nghe được ghi âm từ mọi loại điện thoại. Mỗi câu 4 điểm: Phát âm & thanh điệu (0–1,5) · Ngữ pháp & từ vựng (0–1,5) · Trả lời đúng ý & trôi chảy (0–1).</p>'+R.speak.map((s,i)=>'<div style="border-top:1px dashed #dfe8e1;padding:10px 0"><b>Câu '+(42+i)+'.</b> <span class="zh">'+esc(s.q)+'</span>'+(s.vi?'<div class="sm">'+esc(s.vi)+'</div>':'')+'<div style="margin:6px 0">'+(s.rec&&s.rec.data&&s.rec.data.length>1500?'<audio controls src="'+recU(s.rec.data)+'"></audio> <a class="sm" download="cau'+(42+i)+(/mp4/.test(s.rec.mime)?'.m4a':/wav/.test(s.rec.mime)?'.wav':'.webm')+'" href="'+recU(s.rec.data)+'">⬇ tải</a> <span class="sm">('+(s.rec.dur?Math.round(s.rec.dur)+' giây · ':'')+'ghi '+(s.rec.tries||1)+' lần)</span>':'<i class="no">Không có ghi âm</i>')+'</div><div class="sm">Gợi ý: <span class="zh">'+esc(s.sample)+'</span></div>Phát âm (≤1,5) <input class="s" data-k="s'+i+'a" data-max="1.5" type="number" step="0.5" min="0" max="1.5"> Ngữ pháp (≤1,5) <input class="s" data-k="s'+i+'b" data-max="1.5" type="number" step="0.5" min="0" max="1.5"> Đúng ý (≤1) <input class="s" data-k="s'+i+'c" data-max="1" type="number" step="0.5" min="0" max="1"></div>').join('')+'<p>Nhận xét của GV:</p><textarea id="cmt" style="width:100%;min-height:70px;font-size:1em"></textarea></div>';
 document.getElementById('app').innerHTML=h;
 function calc(){let w=0,s=0;document.querySelectorAll('input.s').forEach(i=>{let v=parseFloat(i.value)||0;const m=+i.dataset.max;if(v>m)v=m;if(v<0)v=0;M[i.dataset.k]=i.value;if(i.dataset.k[0]==='w')w+=v;else s+=v;});
  M.cmt=document.getElementById('cmt').value;try{localStorage.setItem(SK,JSON.stringify(M))}catch(e){}
@@ -742,9 +861,12 @@ document.getElementById('cmt').value=M.cmt||'';document.getElementById('cmt').on
 
 /* ============ KHỞI ĐỘNG ============ */
 if(/Zalo|FBAN|FBAV|Instagram|Line\//i.test(navigator.userAgent)) $('inapp-warn').style.display='block';
-build(); buildSheet(); restore();
-if(st.submitted && st.result){ enterExam(); showSubmitted(); }
-else if(st.started) enterExam();
+(async()=>{
+  try{ await hydrate(); }catch(e){ console.log('hydrate', e); }
+  save(); build(); buildSheet(); restore();
+  if(st.submitted && st.result){ enterExam(); showSubmitted(); }
+  else if(st.started) enterExam();
+})();
 </script>
 </body>
 </html>
